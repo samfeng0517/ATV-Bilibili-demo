@@ -34,6 +34,32 @@ class BVideoPlayPlugin: NSObject, CommonPlayerPlugin {
     private var isProbingCDN = false
     private var lastKnownPlaybackRate: Double
     private weak var loadingStatusLabel: UILabel?
+    /// 当前会话实际传输模式（创建播放资源时快照；设置只影响新建会话）。
+    private var transportMode: MediaTransportMode = .direct
+    /// 加速不可恢复时的播放器级直连恢复次数（有界，避免无限重试）。
+    private var acceleratedRecoveryAttempts = 0
+    private let maxAcceleratedRecoveries = 1
+    /// 单调时钟记录的连续等待起点（systemUptime 秒）。nil 表示当前不在等待。
+    private var acceleratedWaitingSince: TimeInterval?
+
+    /// Falls back to direct transport after 60s of continuous waiting; progress or a user pause resets it.
+    private func noteAcceleratedWaiting(isWaiting: Bool) {
+        guard isWaiting else {
+            acceleratedWaitingSince = nil
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard let since = acceleratedWaitingSince else {
+            acceleratedWaitingSince = now
+            return
+        }
+        guard now - since >= 60 else { return }
+        acceleratedWaitingSince = nil
+        Logger.info("[cdn] 加速模式持续等待超 60s，尝试直连恢复")
+        Task { @MainActor [weak self] in
+            await self?.recoverAcceleratedToDirect()
+        }
+    }
 
     private var stallMonitor = PlaybackStallMonitor()
     private var isEvaluatingHostSwitch = false
@@ -76,13 +102,27 @@ class BVideoPlayPlugin: NSObject, CommonPlayerPlugin {
     /// 供 DebugPlugin 浮层显示的网络诊断信息
     var networkDebugInfo: String {
         var lines = [String]()
+        if let mode = playerDelegate?.effectiveTransportMode, mode != .direct {
+            lines.append("transport: \(mode == .accelerated ? "accel" : "proxy")")
+        }
         if let host = playerDelegate?.currentSegmentHost {
             lines.append("segment host: \(host)")
+        }
+        if let accel = playerDelegate?.accelerationDebugInfo, !accel.isEmpty {
+            lines.append(accel)
         }
         if !cdnProbeReport.isEmpty {
             lines.append(cdnProbeReport)
         }
         return lines.joined(separator: "\n")
+    }
+
+    func playerDidFail(player _: AVPlayer) {
+        // 加速传输整体失败时有限恢复为直连；用户暂停时不擅自续播（由恢复路径保护）。
+        guard transportMode == .accelerated else { return }
+        Task { @MainActor [weak self] in
+            await self?.recoverAcceleratedToDirect()
+        }
     }
 
     func addViewToPlayerOverlay(container: UIView) {
@@ -343,6 +383,15 @@ class BVideoPlayPlugin: NSObject, CommonPlayerPlugin {
 
     private func checkPlaybackHealth() {
         guard let player = playerVC?.player, let item = player.currentItem else { return }
+        // 加速模式已在下载器内做 CDN 调度、竞速和隔离，不再重复测速/换 host；
+        // 只有整体不可恢复时才走有限的播放器级直连恢复，避免两层同时竞争控制权。
+        if transportMode == .accelerated {
+            // The player stays paused until its first item is ready, so a pending start
+            // counts as waiting too.
+            let isStarting = pendingPlaybackStart?.shouldResume == true
+            noteAcceleratedWaiting(isWaiting: preparingLoadGeneration == nil && (isWaitingToPlay || isStarting))
+            return
+        }
         let position = item.currentTime().seconds
         let duration = item.duration.seconds
         let hasEnded = duration.isFinite && position.isFinite && position >= duration
@@ -473,7 +522,8 @@ class BVideoPlayPlugin: NSObject, CommonPlayerPlugin {
                                 generation: generation,
                                 qualitySelection: currentQualitySelection,
                                 preferredHost: host,
-                                isQualitySwitch: true)
+                                isQualitySwitch: true,
+                                forceTransport: transportMode)
             return playerVC?.player !== previousPlayer
         } catch is CancellationError {
             return false
@@ -499,6 +549,9 @@ class BVideoPlayPlugin: NSObject, CommonPlayerPlugin {
                            qualitySelection: BVideoQualitySelection,
                            isQualitySwitch: Bool = false)
     {
+        acceleratedRecoveryAttempts = 0
+        acceleratedWaitingSince = nil
+        transportMode = Settings.multiCDNEnabled ? .accelerated : .direct
         let generation = beginLoadGeneration()
         loadTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -566,7 +619,9 @@ class BVideoPlayPlugin: NSObject, CommonPlayerPlugin {
                            generation: Int,
                            qualitySelection: BVideoQualitySelection,
                            preferredHost: String? = nil,
-                           isQualitySwitch: Bool = false) async throws
+                           isQualitySwitch: Bool = false,
+                           forceTransport: MediaTransportMode? = nil,
+                           restart: (time: CMTime, shouldResume: Bool)? = nil) async throws
     {
         _ = try ensureActiveLoad(generation)
         preparingLoadGeneration = generation
@@ -577,11 +632,12 @@ class BVideoPlayPlugin: NSObject, CommonPlayerPlugin {
                                                playerInfo: playerInfo,
                                                qualitySelection: qualitySelection,
                                                preferredHost: preferredHost,
-                                               isQualitySwitch: isQualitySwitch)
+                                               isQualitySwitch: isQualitySwitch,
+                                               forceTransport: forceTransport)
         // The await above may finish after a newer load generation. Validate
         // before retaining its resource-loader delegate or touching the player.
         let playerVC = try ensureActiveLoad(generation)
-        if isQualitySwitch, let oldPlayer = playerVC.player {
+        if isQualitySwitch, restart == nil, let oldPlayer = playerVC.player {
             let seconds = oldPlayer.currentTime().seconds
             guard seconds.isFinite, seconds >= 0 else {
                 Logger.warn("[player] 無有效播放進度，取消切換")
@@ -595,8 +651,15 @@ class BVideoPlayPlugin: NSObject, CommonPlayerPlugin {
             playerVC.appliesPreferredDisplayCriteriaAutomatically = shouldApplyContentMatch(delegate: delegate)
         }
 
-        guard await prepare(toPlay: prepared.asset, generation: generation, preservingPlayback: isQualitySwitch) else { return }
+        guard await prepare(toPlay: prepared.asset,
+                            generation: generation,
+                            preservingPlayback: isQualitySwitch,
+                            restart: restart)
+        else { return }
         playerDelegate = delegate
+        // 以实际传输模式为准：代理启动失败时播放列表已回退直连 URI，不得按加速处理。
+        transportMode = delegate.effectiveTransportMode
+        acceleratedWaitingSince = nil
         currentQualitySelection = qualitySelection
         lastStalls = 0
         lastDroppedFrames = 0
@@ -607,12 +670,15 @@ class BVideoPlayPlugin: NSObject, CommonPlayerPlugin {
                                playerInfo: PlayerInfo?,
                                qualitySelection: BVideoQualitySelection,
                                preferredHost: String?,
-                               isQualitySwitch: Bool) async throws -> PreparedPlayerMedia
+                               isQualitySwitch: Bool,
+                               forceTransport: MediaTransportMode? = nil) async throws -> PreparedPlayerMedia
     {
+        // 传输模式快照：设置只影响新建播放资源，已开始的不重建
+        let mode = forceTransport ?? (Settings.multiCDNEnabled ? .accelerated : .direct)
         // 所有起播路徑（含已暖機資源）先驗證目前影片與倍速需要的吞吐。
         // 明確選定的節點與執行中的切換則維持指定 host。
         var resolvedHost = preferredHost ?? CDNNodeStore.fixedSelectedHost
-        if resolvedHost == nil {
+        if resolvedHost == nil, mode != .accelerated {
             let candidates = PlayerMediaFactory.primaryCDNCandidates(from: urlInfo, qualitySelection: qualitySelection)
             showLoadingStatus("正在選擇穩定 CDN…")
             defer { showLoadingStatus(nil) }
@@ -624,18 +690,71 @@ class BVideoPlayPlugin: NSObject, CommonPlayerPlugin {
             )
             try Task.checkCancellation()
         }
+        // Accelerated mode skips the startup probe, so warmed media is usable without a resolved host.
         if !isQualitySwitch,
            qualitySelection == .settingsDefault,
-           let resolvedHost, let mediaWarmupManager
+           resolvedHost != nil || mode == .accelerated,
+           let mediaWarmupManager
         {
-            return try await mediaWarmupManager.preparedMedia(for: playInfo, preferredHost: resolvedHost)
+            return try await mediaWarmupManager.preparedMedia(for: playInfo,
+                                                              preferredHost: resolvedHost,
+                                                              transportMode: mode)
         }
 
         return try await PlayerMediaFactory.prepare(aid: playData.aid,
                                                     urlInfo: urlInfo,
                                                     playerInfo: playerInfo,
                                                     qualitySelection: qualitySelection,
-                                                    preferredHost: resolvedHost)
+                                                    preferredHost: resolvedHost,
+                                                    transportMode: mode)
+    }
+
+    /// Bounded fallback that rebuilds the media as direct, keeping position and pause intent.
+    @MainActor
+    private func recoverAcceleratedToDirect() async {
+        guard transportMode == .accelerated else { return }
+        guard acceleratedRecoveryAttempts < maxAcceleratedRecoveries else {
+            Logger.info("[cdn] 加速恢复次数已达上限，不再自动恢复")
+            return
+        }
+        guard let player = playerVC?.player else { return }
+
+        // A player that never became ready, or already failed, cannot report a reliable
+        // position or intent, so restart from an explicit one. A stalled player keeps its
+        // own progress through prepare(preservingPlayback:), as a CDN host switch does.
+        let restart: (time: CMTime, shouldResume: Bool)?
+        if let pending = pendingPlaybackStart {
+            restart = (pending.time, pending.shouldResume)
+        } else if player.currentItem?.status == .failed {
+            let seconds = player.currentTime().seconds
+            let position = seconds.isFinite && seconds > 0 ? seconds : Double(max(0, playData.playerStartPos ?? 0))
+            restart = (CMTime(seconds: position, preferredTimescale: 600), true)
+        } else {
+            guard !isUserPaused else { return }
+            restart = nil
+        }
+        acceleratedRecoveryAttempts += 1
+        Logger.info("[cdn] 加速传输不可恢复，第 \(acceleratedRecoveryAttempts) 次回退直连")
+
+        do {
+            let generation = beginLoadGeneration()
+            try await playmedia(urlInfo: playData.videoPlayURLInfo,
+                                playerInfo: playData.playerInfo,
+                                generation: generation,
+                                qualitySelection: currentQualitySelection,
+                                isQualitySwitch: true,
+                                forceTransport: .direct,
+                                restart: restart)
+        } catch is CancellationError {
+            return
+        } catch {
+            Logger.warn("[cdn] 加速回退直连失败: \(error)")
+        }
+        // The stalled player is still installed, so nothing recovered. A failed item is
+        // already reported through playerDidFail.
+        if !Task.isCancelled, playerVC?.player === player, player.currentItem?.status != .failed {
+            onStallRecoveryFailure?()
+        }
     }
 
     @MainActor
@@ -651,7 +770,8 @@ class BVideoPlayPlugin: NSObject, CommonPlayerPlugin {
                                 playerInfo: playData.playerInfo,
                                 generation: generation,
                                 qualitySelection: selection,
-                                isQualitySwitch: true)
+                                isQualitySwitch: true,
+                                forceTransport: acceleratedRecoveryAttempts >= maxAcceleratedRecoveries ? .direct : nil)
         } catch is CancellationError {
             return
         } catch {
@@ -666,7 +786,11 @@ class BVideoPlayPlugin: NSObject, CommonPlayerPlugin {
     }
 
     @MainActor
-    private func prepare(toPlay asset: AVURLAsset, generation: Int, preservingPlayback: Bool) async -> Bool {
+    private func prepare(toPlay asset: AVURLAsset,
+                         generation: Int,
+                         preservingPlayback: Bool,
+                         restart: (time: CMTime, shouldResume: Bool)?) async -> Bool
+    {
         guard loadGeneration == generation,
               !Task.isCancelled,
               let playerVC
@@ -696,7 +820,9 @@ class BVideoPlayPlugin: NSObject, CommonPlayerPlugin {
             return false
         }
         // 舊播放器留在畫面上，等新來源跳到原進度後再交換，避免閃出影片開頭。
-        if preservingPlayback, let oldPlayer = playerVC.player {
+        if let restart {
+            pendingPlaybackStart = (restart.time, restart.shouldResume, false)
+        } else if preservingPlayback, let oldPlayer = playerVC.player {
             let time = oldPlayer.currentTime()
             let shouldResume = oldPlayer.timeControlStatus != .paused
             oldPlayer.pause()

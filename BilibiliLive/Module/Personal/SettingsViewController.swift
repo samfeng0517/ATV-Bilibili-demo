@@ -253,6 +253,7 @@ class SettingsViewController: UIViewController {
                 if !BVideoUrlUtils.supportsHEVCHardwareDecoding {
                     Toggle(title: "AVC 優先（卡頓時可嘗試）", setting: Settings.preferAvc, onChange: Settings.preferAvc.toggle())
                 }
+                Toggle(title: "多 CDN 并发加速", setting: Settings.multiCDNEnabled, onChange: Settings.multiCDNEnabled.toggle())
                 Toggle(title: "无损音频和杜比全景声", setting: Settings.losslessAudio, onChange: Settings.losslessAudio.toggle())
                 Toggle(title: "匹配视频内容", setting: Settings.contentMatch, onChange: Settings.contentMatch.toggle())
                 Toggle(title: "仅在HDR视频匹配视频内容", setting: Settings.contentMatchOnlyInHDR, onChange: Settings.contentMatchOnlyInHDR.toggle())

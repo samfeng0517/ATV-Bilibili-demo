@@ -38,6 +38,13 @@ class CommonPlayerViewController: UIViewController {
     private var isTransportBarVisible = false
     private var isEnd = false
     private var isRestoringFromPip = false
+
+    var isPlayingWithHiddenTransportBar: Bool {
+        playerVC.player?.timeControlStatus == .playing &&
+            !isTransportBarVisible &&
+            !PipRecorder.shared.playingPipViewController.contains { $0 === self }
+    }
+
     var showsPlaybackControls = true
     var allowsPictureInPicturePlayback = true
 

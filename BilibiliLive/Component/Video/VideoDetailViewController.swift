@@ -127,6 +127,8 @@ class VideoDetailViewController: UIViewController {
         pageCollectionView.register(BLTextOnlyCollectionViewCell.self, forCellWithReuseIdentifier: String(describing: BLTextOnlyCollectionViewCell.self))
         pageCollectionView.collectionViewLayout = makePageCollectionViewLayout()
         pageCollectionView.clipsToBounds = false
+        // Lets a focused comment card's shadow spill past the row.
+        replysCollectionView.clipsToBounds = false
         setupPageRangeCollectionView()
         recommandCollectionView.register(RelatedVideoCell.self, forCellWithReuseIdentifier: String(describing: RelatedVideoCell.self))
         ugcCollectionView.register(RelatedVideoCell.self, forCellWithReuseIdentifier: String(describing: RelatedVideoCell.self))
@@ -814,8 +816,8 @@ class RelatedVideoCell: BLMotionCollectionViewCell {
     }
 
     private func startScroll() {
-        titleLabel.restartLabel()
         titleLabel.holdScrolling = false
+        titleLabel.restartLabel()
     }
 
     private func stopScroll() {

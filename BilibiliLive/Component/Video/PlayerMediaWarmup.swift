@@ -56,7 +56,8 @@ enum PlayerMediaFactory {
                         urlInfo: VideoPlayURLInfo,
                         playerInfo: PlayerInfo?,
                         qualitySelection: BVideoQualitySelection = .settingsDefault,
-                        preferredHost: String? = nil) async throws -> PreparedPlayerMedia
+                        preferredHost: String? = nil,
+                        transportMode: MediaTransportMode = .direct) async throws -> PreparedPlayerMedia
     {
         let playURL = URL(string: BilibiliVideoResourceLoaderDelegate.URLs.play)!
         let headers: [String: String] = [
@@ -69,7 +70,8 @@ enum PlayerMediaFactory {
                              subtitles: playerInfo?.subtitle?.subtitles ?? [],
                              aid: aid,
                              qualitySelection: qualitySelection,
-                             preferredHost: preferredHost)
+                             preferredHost: preferredHost,
+                             transportMode: transportMode)
         asset.resourceLoader.setDelegate(delegate, queue: DispatchQueue(label: "loader.\(aid).\(UUID().uuidString)"))
         try Task.checkCancellation()
         let playable = try await asset.load(.isPlayable)
@@ -109,6 +111,12 @@ actor PlayerMediaWarmupManager {
               let snapshot = try? await playContextCache.context(for: resolved, mode: .regular),
               !Task.isCancelled
         else { return }
+        if Settings.multiCDNEnabled {
+            _ = try? await preparedMedia(for: resolved,
+                                         preferredHost: CDNNodeStore.fixedSelectedHost,
+                                         transportMode: .accelerated)
+            return
+        }
         let info = snapshot.videoPlayURLInfo
         let host = await CDNDiagnostics.cachedHost(
             urls: PlayerMediaFactory.primaryCDNCandidates(from: info, qualitySelection: .settingsDefault),
@@ -117,16 +125,21 @@ actor PlayerMediaWarmupManager {
                                                                     playbackRate: Double(Settings.mediaPlayerSpeed.value))
         )
         guard let host, !Task.isCancelled else { return }
-        _ = try? await preparedMedia(for: resolved, preferredHost: host)
+        _ = try? await preparedMedia(for: resolved, preferredHost: host, transportMode: .direct)
     }
 
-    func preparedMedia(for playInfo: PlayInfo, preferredHost: String) async throws -> PreparedPlayerMedia {
+    /// preferredHost may be nil only in accelerated mode, where the range downloader schedules CDNs itself.
+    func preparedMedia(for playInfo: PlayInfo,
+                       preferredHost: String?,
+                       transportMode: MediaTransportMode) async throws -> PreparedPlayerMedia
+    {
         let generation = cancellationGeneration
         let resolvedPlayInfo = try await PlayInfoResolver.resolve(playInfo)
         try Task.checkCancellation()
         guard cancellationGeneration == generation else { throw CancellationError() }
-        let key = "\(resolvedPlayInfo.sequenceKey)::\(preferredHost)::\(BVideoQualitySelection.settingsDefault)"
-        if let cached = prepared[key], cached.delegate.prewarmedVideoHost == preferredHost {
+        // Direct and proxied media must never share a cache entry.
+        let key = "\(resolvedPlayInfo.sequenceKey)::\(preferredHost ?? "auto")::\(BVideoQualitySelection.settingsDefault)#\(transportCacheKey(for: transportMode))"
+        if let cached = prepared[key], Self.matches(cached, preferredHost: preferredHost) {
             touch(key)
             return cached
         }
@@ -134,7 +147,7 @@ actor PlayerMediaWarmupManager {
         prepared[key] = nil
         if let entry = inFlight[key] {
             let media = try await resolve(entry, for: key)
-            if media.delegate.prewarmedVideoHost == preferredHost { return media }
+            if Self.matches(media, preferredHost: preferredHost) { return media }
             prepared[key] = nil
         }
 
@@ -147,7 +160,8 @@ actor PlayerMediaWarmupManager {
                 aid: resolvedPlayInfo.aid,
                 urlInfo: snapshot.videoPlayURLInfo,
                 playerInfo: snapshot.playerInfo,
-                preferredHost: preferredHost
+                preferredHost: preferredHost,
+                transportMode: transportMode
             )
         }
 
@@ -190,6 +204,18 @@ actor PlayerMediaWarmupManager {
     private func touch(_ key: String) {
         accessOrder.removeAll { $0 == key }
         accessOrder.append(key)
+    }
+
+    private static func matches(_ media: PreparedPlayerMedia, preferredHost: String?) -> Bool {
+        preferredHost == nil || media.delegate.prewarmedVideoHost == preferredHost
+    }
+
+    private func transportCacheKey(for mode: MediaTransportMode) -> String {
+        switch mode {
+        case .direct: return "direct"
+        case .proxy: return "proxy"
+        case .accelerated: return "accel"
+        }
     }
 
     private func trimToCapacity() {

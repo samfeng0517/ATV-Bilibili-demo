@@ -9,18 +9,16 @@ class BVideoQualityPlugin: NSObject, CommonPlayerPlugin {
     private weak var playerVC: AVPlayerViewController?
     private let playData: PlayerDetailData
     private var availableQualities: [QualityOption] = []
-    private var currentQualityId: Int?
-    private var currentStreamIndex: Int? // 当前选中的流索引
+    private var currentStreamIndex: Int? // 当前正在播放或锁定的流索引
     private var isAutomatic = false
+    private var accessLogObserver: NSObjectProtocol?
     private var onQualityChange: ((BVideoQualitySelection) -> Void)?
 
     struct QualityOption {
         let id: Int
-        let name: String
-        let description: String
-        let bandwidth: Int // 该流的码率（bps）
-        let codec: String // 编码格式（如 avc1, hev1）
-        let streamIndex: Int? // 在 dash.video 数组中的索引（用于精确定位流）
+        let title: String
+        let groupTitle: String
+        let streamIndex: Int // 在 dash.video 数组中的索引（用于精确定位流）
     }
 
     init(detailData: PlayerDetailData, onQualityChange: @escaping (BVideoQualitySelection) -> Void) {
@@ -28,139 +26,151 @@ class BVideoQualityPlugin: NSObject, CommonPlayerPlugin {
         self.onQualityChange = onQualityChange
         super.init()
 
-        // 从 VideoPlayURLInfo 中提取可用画质
+        // 从 VideoPlayURLInfo 中提取可用画质及默认起播流索引
         extractAvailableQualities()
+    }
+
+    deinit {
+        removeAccessLogObserver()
     }
 
     func playerDidLoad(playerVC: AVPlayerViewController) {
         self.playerVC = playerVC
+        if let player = playerVC.player {
+            observeAccessLog(for: player)
+        }
+    }
+
+    func playerDidChange(player: AVPlayer) {
+        observeAccessLog(for: player)
+    }
+
+    func playerDidCleanUp(player _: AVPlayer) {
+        removeAccessLogObserver()
     }
 
     private func extractAvailableQualities() {
         let supportFormats = playData.videoPlayURLInfo.support_formats
         let allVideoStreams = playData.videoPlayURLInfo.dash.video
         let videoStreams = BVideoUrlUtils.applyingCodecPreference(to: allVideoStreams)
+        // Mirrors applyingCodecPreference: AVC only takes priority without hardware HEVC.
+        let preferAvc = !BVideoUrlUtils.supportsHEVCHardwareDecoding
 
-        // 为每个视频流创建一个 QualityOption
-        availableQualities = videoStreams.compactMap { stream in
+        let candidates = videoStreams.compactMap { stream -> VODStreamCandidate? in
+            // Selection uses indices into the unfiltered dash.video array.
             guard let index = allVideoStreams.firstIndex(of: stream) else { return nil }
-            // 尝试从 support_formats 中找到该画质的描述信息
             let format = supportFormats.first { $0.quality == stream.id }
-            let baseName = format?.new_description ?? "画质 \(stream.id)"
-
-            // 提取编码类型（avc1 -> AVC, hev1 -> HEVC）
-            let codecType: String
-            if stream.codecs.starts(with: "avc") {
-                codecType = "AVC"
-            } else if stream.codecs.starts(with: "hev") || stream.codecs.starts(with: "hvc") {
-                codecType = "HEVC"
-            } else {
-                codecType = String(stream.codecs.prefix(4))
-            }
-
-            // 构建完整的名称：画质名称 (编码, 码率)
-            let mbps = Double(stream.bandwidth) / 1_000_000.0
-            let fullName = String(format: "%@ (%@, %.1f Mbps)", baseName, codecType, mbps)
-
-            return QualityOption(
+            let fallbackDesc = [format?.new_description, format?.display_desc]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty }
+            return VODStreamCandidate(
                 id: stream.id,
-                name: fullName,
-                description: format?.display_desc ?? "",
+                width: stream.width,
+                height: stream.height,
+                frameRate: stream.frame_rate,
+                codecs: stream.codecs,
                 bandwidth: stream.bandwidth,
-                codec: stream.codecs,
+                fallbackDescription: fallbackDesc,
                 streamIndex: index
             )
         }
 
-        // 按画质 ID 降序排序，同画质按码率降序排序
-        availableQualities.sort {
-            if $0.id != $1.id {
-                return $0.id > $1.id
-            } else {
-                return $0.bandwidth > $1.bandwidth
-            }
+        availableQualities = StreamMenuFormatting.sortVODStreams(candidates, preferAvc: preferAvc).map { candidate in
+            let groupTitle = candidate.fallbackDescription ?? "画质 \(candidate.id)"
+            return QualityOption(
+                id: candidate.id,
+                title: StreamMenuFormatting.formatVODStreamTitle(candidate),
+                groupTitle: groupTitle,
+                streamIndex: candidate.streamIndex
+            )
         }
 
         let initialSelection = BVideoQualitySelection.settingsDefault
         isAutomatic = initialSelection == .automatic
-        let initiallySelectedVideo = BVideoUrlUtils
+        // In automatic mode the active stream is unknown until the access log reports it.
+        currentStreamIndex = isAutomatic ? nil : BVideoUrlUtils
             .selectingVideos(from: allVideoStreams, selection: initialSelection)
             .first
-        currentQualityId = initiallySelectedVideo?.id
-        currentStreamIndex = initiallySelectedVideo.flatMap { allVideoStreams.firstIndex(of: $0) }
+            .flatMap { allVideoStreams.firstIndex(of: $0) }
     }
 
-    func addMenuItems(current: inout [UIMenuElement]) -> [UIMenuElement] {
+    private func observeAccessLog(for player: AVPlayer) {
+        removeAccessLogObserver()
+        _ = syncActiveStreamFromAccessLog(player: player)
+        guard let item = player.currentItem else { return }
+        accessLogObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemNewAccessLogEntry,
+            object: item,
+            queue: .main
+        ) { [weak self, weak player] _ in
+            guard let self, let player, self.isAutomatic else { return }
+            if self.syncActiveStreamFromAccessLog(player: player) {
+                (self.playerVC?.parent as? CommonPlayerViewController)?.updateMenus()
+            }
+        }
+    }
+
+    private func removeAccessLogObserver() {
+        if let accessLogObserver {
+            NotificationCenter.default.removeObserver(accessLogObserver)
+        }
+        accessLogObserver = nil
+    }
+
+    @discardableResult
+    private func syncActiveStreamFromAccessLog(player: AVPlayer) -> Bool {
+        guard isAutomatic,
+              let uri = player.currentItem?.accessLog()?.events.last?.uri,
+              let detectedIndex = StreamMenuFormatting.parseDashStreamIndex(fromURI: uri),
+              availableQualities.contains(where: { $0.streamIndex == detectedIndex }),
+              detectedIndex != currentStreamIndex
+        else {
+            return false
+        }
+        currentStreamIndex = detectedIndex
+        return true
+    }
+
+    func addMenuItems(current _: inout [UIMenuElement]) -> [UIMenuElement] {
         guard !availableQualities.isEmpty else { return [] }
+
+        if let player = playerVC?.player {
+            _ = syncActiveStreamFromAccessLog(player: player)
+        }
 
         let qualityImage = UIImage(systemName: "video.fill")
 
+        // Automatic mode checks only this item and names the stream AVPlayer is actually using.
+        let activeTitle = availableQualities.first { $0.streamIndex == currentStreamIndex }?.title
         let automaticAction = UIAction(
-            title: "自動",
+            title: isAutomatic ? ["自動", activeTitle].compactMap { $0 }.joined(separator: " · ") : "自動",
             state: isAutomatic ? .on : .off
         ) { [weak self] _ in
             self?.switchToAutomaticQuality()
         }
 
-        // 按画质 ID 分组
+        // 按画质 ID 分组，并在组内保持编码优先级与码率降序
         let groupedQualities = Dictionary(grouping: availableQualities, by: { $0.id })
-
-        // 获取所有唯一的画质 ID 并排序
         let sortedQualityIds = groupedQualities.keys.sorted(by: >)
 
-        // 为每个画质创建子菜单
+        // 为每个画质档位创建内联分组，每条流直接显示完整规格（分辨率、帧率、HDR/杜比视界、编码与码率）
         let qualitySubmenus = sortedQualityIds.map { qualityId -> UIMenu in
-            let streams = groupedQualities[qualityId]!
+            let streams = groupedQualities[qualityId] ?? []
+            let menuTitle = streams.first?.groupTitle ?? "画质 \(qualityId)"
 
-            // 获取画质的基础名称（去掉编码和码率信息）
-            let baseName: String
-            if let firstStream = streams.first {
-                // 从完整名称中提取基础名称（如 "4K 超高清 (AVC, 27.2 Mbps)" -> "4K 超高清"）
-                if let range = firstStream.name.range(of: " (") {
-                    baseName = String(firstStream.name[..<range.lowerBound])
-                } else {
-                    baseName = firstStream.name
-                }
-            } else {
-                baseName = "画质 \(qualityId)"
-            }
-
-            // 为该画质下的每个流创建菜单项
             let streamActions = streams.map { quality -> UIAction in
-                // 检查是否是当前选中的流
-                let isCurrentStream = !isAutomatic && quality.id == currentQualityId &&
-                    (currentStreamIndex == nil || quality.streamIndex == currentStreamIndex)
-
-                // 提取编码和码率信息（如 "AVC, 27.2 Mbps"）
-                let streamInfo: String
-                if let range = quality.name.range(of: " (") {
-                    let infoWithParens = String(quality.name[range.lowerBound...])
-                    streamInfo = infoWithParens.trimmingCharacters(in: CharacterSet(charactersIn: " ()"))
-                } else {
-                    let mbps = Double(quality.bandwidth) / 1_000_000.0
-                    streamInfo = String(format: "%.1f Mbps", mbps)
-                }
-
+                let isCurrentStream = !isAutomatic && quality.streamIndex == currentStreamIndex
                 return UIAction(
-                    title: streamInfo,
+                    title: quality.title,
                     state: isCurrentStream ? .on : .off
                 ) { [weak self] _ in
                     self?.switchQuality(to: quality)
                 }
             }
 
-            // 如果只有一个流，显示完整信息
-            let menuTitle: String
-            if streams.count == 1, let stream = streams.first {
-                let mbps = Double(stream.bandwidth) / 1_000_000.0
-                menuTitle = String(format: "%@ (%.1f Mbps)", baseName, mbps)
-            } else {
-                menuTitle = baseName
-            }
-
             return UIMenu(
                 title: menuTitle,
-                options: streams.count == 1 ? [] : [.displayInline],
+                options: [.displayInline],
                 children: streamActions
             )
         }
@@ -177,21 +187,17 @@ class BVideoQualityPlugin: NSObject, CommonPlayerPlugin {
 
     private func switchQuality(to quality: QualityOption) {
         isAutomatic = false
-        currentQualityId = quality.id
         currentStreamIndex = quality.streamIndex
+        (playerVC?.parent as? CommonPlayerViewController)?.updateMenus()
 
         // 触发画质切换
-        if let streamIndex = quality.streamIndex {
-            onQualityChange?(.stream(quality: quality.id, index: streamIndex))
-        } else {
-            onQualityChange?(.preferred(quality.id))
-        }
+        onQualityChange?(.stream(quality: quality.id, index: quality.streamIndex))
     }
 
     private func switchToAutomaticQuality() {
         isAutomatic = true
-        currentQualityId = nil
         currentStreamIndex = nil
+        (playerVC?.parent as? CommonPlayerViewController)?.updateMenus()
         onQualityChange?(.automatic)
     }
 }
