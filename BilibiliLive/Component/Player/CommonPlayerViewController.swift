@@ -90,6 +90,13 @@ class CommonPlayerViewController: UIViewController {
     func exitPlayer(animated: Bool = true, completion: (() -> Void)? = nil) {
         Logger.debug("[exit] exitPlayer")
         isExitAuthorized = true
+        // AVKit does not know it is being dismissed, so a remote press during the
+        // transition can make it queue a presentation (e.g. the info panel on a down
+        // swipe) that UIKit runs after the transition and that throws. Block AVKit's
+        // input here: blocking it in viewWillDisappear did not prevent the crash.
+        // Only AVKit's view: this container must still consume a second Menu press,
+        // or the system takes it and sends the app to the Home screen.
+        playerVC.view.isUserInteractionEnabled = false
         if let presenter = presentingViewController {
             presenter.dismiss(animated: animated, completion: completion)
         } else {
@@ -126,6 +133,12 @@ class CommonPlayerViewController: UIViewController {
             return
         }
         super.dismiss(animated: flag, completion: completion)
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        // A player presented again (restored from Picture in Picture) takes input again.
+        playerVC.view.isUserInteractionEnabled = true
     }
 
     override func viewWillDisappear(_ animated: Bool) {
